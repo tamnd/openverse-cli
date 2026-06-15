@@ -1,0 +1,10 @@
+title       = "openverse"
+baseURL     = "https://openverse-cli.tamnd.com/"
+description = "Search Creative Commons licensed images and audio via the OpenVerse API."
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/openverse-cli"
