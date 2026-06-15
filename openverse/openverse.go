@@ -1,39 +1,42 @@
 // Package openverse is the library behind the openverse command line:
-// the HTTP client, request shaping, and the typed data models for openverse.
+// the HTTP client, request shaping, and the typed data models for the
+// OpenVerse API at api.openverse.org.
 //
-// The Client here is the spine every command shares. It sets a real
-// User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
+// OpenVerse is WordPress's index of Creative Commons licensed images and audio.
+// Anonymous access is free and works without an API key; each query returns up
+// to 240 results (20 per page, 12 pages).
+//
+// The Client here is the spine every command shares. It sets a real User-Agent,
+// paces requests so a busy session stays polite, and retries the transient
+// failures (429 and 5xx) that any public API throws under load.
 package openverse
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to openverse. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "openverse/dev (+https://github.com/tamnd/openverse-cli)"
+// DefaultUserAgent identifies the client to OpenVerse.
+const DefaultUserAgent = "openverse-cli/0.1 (tamnd87@gmail.com)"
 
-// Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at openverse.com; change it once you
-// know the real endpoints you want to read.
-const Host = "openverse.com"
+// Host is the API hostname.
+const Host = "api.openverse.org"
 
-// BaseURL is the root every request is built from.
-const BaseURL = "https://" + Host
+// BaseURL is the versioned API root every request is built from.
+const BaseURL = "https://api.openverse.org/v1"
 
-// Client talks to openverse over HTTP.
+// Client talks to the OpenVerse API over HTTP.
 type Client struct {
 	HTTP      *http.Client
 	UserAgent string
+	BaseURL   string
 	// Rate is the minimum gap between requests. Zero means no pacing.
 	Rate    time.Duration
 	Retries int
@@ -41,20 +44,21 @@ type Client struct {
 	last time.Time
 }
 
-// NewClient returns a Client with sensible defaults: a 30s timeout, a 200ms
-// minimum gap between requests, and five retries on transient errors.
+// NewClient returns a Client with sensible defaults: a 15s timeout, a 500ms
+// minimum gap between requests, and three retries on transient errors.
 func NewClient() *Client {
 	return &Client{
-		HTTP:      &http.Client{Timeout: 30 * time.Second},
+		HTTP:      &http.Client{Timeout: 15 * time.Second},
 		UserAgent: DefaultUserAgent,
-		Rate:      200 * time.Millisecond,
-		Retries:   5,
+		BaseURL:   BaseURL,
+		Rate:      500 * time.Millisecond,
+		Retries:   3,
 	}
 }
 
-// Get fetches url and returns the response body. It paces and retries according
-// to the client's settings. The caller owns nothing extra; the body is read
-// fully and closed here.
+// Get fetches rawURL and returns the response body. It paces and retries
+// according to the client's settings. The caller owns nothing extra; the body
+// is read fully and closed here.
 func (c *Client) Get(ctx context.Context, rawURL string) ([]byte, error) {
 	var lastErr error
 	for attempt := 0; attempt <= c.Retries; attempt++ {
@@ -84,6 +88,7 @@ func (c *Client) do(ctx context.Context, rawURL string) (body []byte, retry bool
 		return nil, false, err
 	}
 	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("Accept", "application/json")
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -93,6 +98,9 @@ func (c *Client) do(ctx context.Context, rawURL string) (body []byte, retry bool
 
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 		return nil, true, fmt.Errorf("http %d", resp.StatusCode)
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, false, ErrNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, false, fmt.Errorf("http %d", resp.StatusCode)
@@ -124,110 +132,265 @@ func backoff(attempt int) time.Duration {
 	return d
 }
 
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on openverse.com. It is a stand-in for the typed records you
-// will model from the real openverse endpoints.
-//
-// The kit struct tags make it addressable as a resource URI (see domain.go): ID
-// is the URI id, and Body is the long text `openverse cat` and the Markdown
-// export print. The table tags shape the terminal grid (`-o table`) without
-// touching the JSON: URL is flagged the canonical column the `url` format prints,
-// and Body is hidden from the grid with `table:"-"` because a long preview wrecks
-// a row, though it still rides in `-o json` and `openverse cat`. Swap `-` for
-// `table:"body,truncate"` if you would rather clip it to the terminal width.
-type Page struct {
-	ID    string `json:"id" kit:"id" table:"id"`
-	URL   string `json:"url" table:"url,url"`
-	Title string `json:"title,omitempty" table:"title"`
-	Body  string `json:"body,omitempty" kit:"body" table:"-"`
+// ErrNotFound is returned when the API responds with 404.
+var ErrNotFound = fmt.Errorf("not found")
+
+// ErrRateLimited is returned when the API responds with 429 after all retries.
+var ErrRateLimited = fmt.Errorf("rate limited")
+
+// --- wire types (internal) ---
+
+type apiTag struct {
+	Name string `json:"name"`
 }
 
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
-	body, err := c.Get(ctx, url)
+type apiImage struct {
+	ID                string   `json:"id"`
+	Title             string   `json:"title"`
+	Creator           string   `json:"creator"`
+	CreatorURL        string   `json:"creator_url"`
+	URL               string   `json:"url"`
+	Thumbnail         string   `json:"thumbnail"`
+	DetailURL         string   `json:"detail_url"`
+	ForeignLandingURL string   `json:"foreign_landing_url"`
+	License           string   `json:"license"`
+	LicenseVersion    string   `json:"license_version"`
+	LicenseURL        string   `json:"license_url"`
+	Provider          string   `json:"provider"`
+	Source            string   `json:"source"`
+	Width             int      `json:"width"`
+	Height            int      `json:"height"`
+	Tags              []apiTag `json:"tags"`
+}
+
+type apiAudio struct {
+	ID                string   `json:"id"`
+	Title             string   `json:"title"`
+	Creator           string   `json:"creator"`
+	CreatorURL        string   `json:"creator_url"`
+	URL               string   `json:"url"`
+	Thumbnail         string   `json:"thumbnail"`
+	DetailURL         string   `json:"detail_url"`
+	ForeignLandingURL string   `json:"foreign_landing_url"`
+	License           string   `json:"license"`
+	LicenseVersion    string   `json:"license_version"`
+	LicenseURL        string   `json:"license_url"`
+	Provider          string   `json:"provider"`
+	Source            string   `json:"source"`
+	Duration          int      `json:"duration"`
+	BitRate           int      `json:"bit_rate"`
+	SampleRate        int      `json:"sample_rate"`
+	Tags              []apiTag `json:"tags"`
+}
+
+type imagesResponse struct {
+	ResultCount int        `json:"result_count"`
+	PageCount   int        `json:"page_count"`
+	Results     []apiImage `json:"results"`
+}
+
+type audioResponse struct {
+	ResultCount int        `json:"result_count"`
+	PageCount   int        `json:"page_count"`
+	Results     []apiAudio `json:"results"`
+}
+
+// --- public record types ---
+
+// Image is one Creative Commons licensed image from OpenVerse.
+type Image struct {
+	ID                string   `json:"id" kit:"id" table:"id"`
+	Title             string   `json:"title" table:"title"`
+	Creator           string   `json:"creator,omitempty" table:"creator"`
+	CreatorURL        string   `json:"creator_url,omitempty" table:"-"`
+	URL               string   `json:"url" table:"url,url"`
+	Thumbnail         string   `json:"thumbnail,omitempty" table:"-"`
+	DetailURL         string   `json:"detail_url,omitempty" table:"-"`
+	ForeignLandingURL string   `json:"foreign_landing_url,omitempty" table:"-"`
+	License           string   `json:"license" table:"license"`
+	LicenseVersion    string   `json:"license_version,omitempty" table:"-"`
+	LicenseURL        string   `json:"license_url,omitempty" table:"-"`
+	Provider          string   `json:"provider" table:"provider"`
+	Source            string   `json:"source,omitempty" table:"-"`
+	Width             int      `json:"width,omitempty" table:"width"`
+	Height            int      `json:"height,omitempty" table:"height"`
+	Tags              []string `json:"tags,omitempty" table:"tags"`
+}
+
+// Audio is one Creative Commons licensed audio track from OpenVerse.
+type Audio struct {
+	ID                string   `json:"id" kit:"id" table:"id"`
+	Title             string   `json:"title" table:"title"`
+	Creator           string   `json:"creator,omitempty" table:"creator"`
+	CreatorURL        string   `json:"creator_url,omitempty" table:"-"`
+	URL               string   `json:"url" table:"url,url"`
+	Thumbnail         string   `json:"thumbnail,omitempty" table:"-"`
+	DetailURL         string   `json:"detail_url,omitempty" table:"-"`
+	ForeignLandingURL string   `json:"foreign_landing_url,omitempty" table:"-"`
+	License           string   `json:"license" table:"license"`
+	LicenseVersion    string   `json:"license_version,omitempty" table:"-"`
+	LicenseURL        string   `json:"license_url,omitempty" table:"-"`
+	Provider          string   `json:"provider" table:"provider"`
+	Source            string   `json:"source,omitempty" table:"-"`
+	Duration          int      `json:"duration,omitempty" table:"duration"`
+	BitRate           int      `json:"bit_rate,omitempty" table:"bit_rate"`
+	SampleRate        int      `json:"sample_rate,omitempty" table:"-"`
+	Tags              []string `json:"tags,omitempty" table:"tags"`
+}
+
+// License describes a Creative Commons license type.
+type License struct {
+	Code        string `json:"code" table:"code"`
+	Name        string `json:"name" table:"name"`
+	URL         string `json:"url" table:"url,url"`
+	Commercial  bool   `json:"commercial" table:"commercial"`
+	Derivatives string `json:"derivatives" table:"derivatives"` // "yes", "no", "share-alike"
+}
+
+// --- client methods ---
+
+// ImageSearchParams holds the optional filters for image search.
+type ImageSearchParams struct {
+	License  string
+	Provider string
+	PageSize int
+	Page     int
+}
+
+// AudioSearchParams holds the optional filters for audio search.
+type AudioSearchParams struct {
+	License  string
+	Provider string
+	PageSize int
+	Page     int
+}
+
+// SearchImages queries the /v1/images/ endpoint and returns the results.
+func (c *Client) SearchImages(ctx context.Context, query string, p ImageSearchParams) ([]*Image, error) {
+	u := c.buildURL("/images/", query, p.License, p.Provider, p.PageSize, p.Page)
+	body, err := c.Get(ctx, u)
 	if err != nil {
 		return nil, err
 	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
-}
-
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
-	if err != nil {
-		return nil, err
+	var resp imagesResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("parse images response: %w", err)
 	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
-		if limit > 0 && len(out) >= limit {
-			break
-		}
+	out := make([]*Image, 0, len(resp.Results))
+	for i := range resp.Results {
+		out = append(out, imageFromAPI(&resp.Results[i]))
 	}
 	return out, nil
 }
 
-// Search fetches the site's search results for query and returns the matching
-// pages as stubs, the same shape PageLinks emits, so every hit is an addressable
-// openverse.com page URI a host can follow. Like the rest of the scaffold it is a
-// stand-in: it reads the links out of a results page rather than a real search
-// API. Point it at the real endpoint and parse the real result shape once you
-// know it.
-func (c *Client) Search(ctx context.Context, query string, limit int) ([]*Page, error) {
-	body, err := c.Get(ctx, BaseURL+"/search?q="+url.QueryEscape(query))
+// SearchAudio queries the /v1/audio/ endpoint and returns the results.
+func (c *Client) SearchAudio(ctx context.Context, query string, p AudioSearchParams) ([]*Audio, error) {
+	u := c.buildURL("/audio/", query, p.License, p.Provider, p.PageSize, p.Page)
+	body, err := c.Get(ctx, u)
 	if err != nil {
 		return nil, err
 	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
-		if limit > 0 && len(out) >= limit {
-			break
-		}
+	var resp audioResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("parse audio response: %w", err)
+	}
+	out := make([]*Audio, 0, len(resp.Results))
+	for i := range resp.Results {
+		out = append(out, audioFromAPI(&resp.Results[i]))
 	}
 	return out, nil
 }
 
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
+// KnownLicenses returns the static list of Creative Commons license types
+// that OpenVerse supports. No API call is made.
+func KnownLicenses() []*License {
+	return []*License{
+		{Code: "cc0", Name: "CC0 1.0 Universal", URL: "https://creativecommons.org/publicdomain/zero/1.0/", Commercial: true, Derivatives: "yes"},
+		{Code: "pdm", Name: "Public Domain Mark 1.0", URL: "https://creativecommons.org/publicdomain/mark/1.0/", Commercial: true, Derivatives: "yes"},
+		{Code: "by", Name: "Attribution 4.0 International", URL: "https://creativecommons.org/licenses/by/4.0/", Commercial: true, Derivatives: "yes"},
+		{Code: "by-sa", Name: "Attribution-ShareAlike 4.0 International", URL: "https://creativecommons.org/licenses/by-sa/4.0/", Commercial: true, Derivatives: "share-alike"},
+		{Code: "by-nd", Name: "Attribution-NoDerivatives 4.0 International", URL: "https://creativecommons.org/licenses/by-nd/4.0/", Commercial: true, Derivatives: "no"},
+		{Code: "by-nc", Name: "Attribution-NonCommercial 4.0 International", URL: "https://creativecommons.org/licenses/by-nc/4.0/", Commercial: false, Derivatives: "yes"},
+		{Code: "by-nc-sa", Name: "Attribution-NonCommercial-ShareAlike 4.0 International", URL: "https://creativecommons.org/licenses/by-nc-sa/4.0/", Commercial: false, Derivatives: "share-alike"},
+		{Code: "by-nc-nd", Name: "Attribution-NonCommercial-NoDerivatives 4.0 International", URL: "https://creativecommons.org/licenses/by-nc-nd/4.0/", Commercial: false, Derivatives: "no"},
+	}
+}
 
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
+// --- helpers ---
+
+func (c *Client) buildURL(path, query, license, provider string, pageSize, page int) string {
+	base := strings.TrimRight(c.BaseURL, "/") + path
+	q := url.Values{}
+	q.Set("q", query)
+	if pageSize > 0 {
+		q.Set("page_size", strconv.Itoa(pageSize))
+	} else {
+		q.Set("page_size", "20")
+	}
+	if page > 1 {
+		q.Set("page", strconv.Itoa(page))
+	}
+	if license != "" {
+		q.Set("license", license)
+	}
+	if provider != "" {
+		q.Set("provider", provider)
+	}
+	return base + "?" + q.Encode()
+}
+
+func flatTags(tags []apiTag) []string {
+	if len(tags) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(tags))
+	for _, t := range tags {
+		if t.Name != "" {
+			out = append(out, t.Name)
 		}
 	}
 	return out
 }
 
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
+func imageFromAPI(a *apiImage) *Image {
+	return &Image{
+		ID:                a.ID,
+		Title:             a.Title,
+		Creator:           a.Creator,
+		CreatorURL:        a.CreatorURL,
+		URL:               a.URL,
+		Thumbnail:         a.Thumbnail,
+		DetailURL:         a.DetailURL,
+		ForeignLandingURL: a.ForeignLandingURL,
+		License:           a.License,
+		LicenseVersion:    a.LicenseVersion,
+		LicenseURL:        a.LicenseURL,
+		Provider:          a.Provider,
+		Source:            a.Source,
+		Width:             a.Width,
+		Height:            a.Height,
+		Tags:              flatTags(a.Tags),
 	}
-	return s
+}
+
+func audioFromAPI(a *apiAudio) *Audio {
+	return &Audio{
+		ID:                a.ID,
+		Title:             a.Title,
+		Creator:           a.Creator,
+		CreatorURL:        a.CreatorURL,
+		URL:               a.URL,
+		Thumbnail:         a.Thumbnail,
+		DetailURL:         a.DetailURL,
+		ForeignLandingURL: a.ForeignLandingURL,
+		License:           a.License,
+		LicenseVersion:    a.LicenseVersion,
+		LicenseURL:        a.LicenseURL,
+		Provider:          a.Provider,
+		Source:            a.Source,
+		Duration:          a.Duration,
+		BitRate:           a.BitRate,
+		SampleRate:        a.SampleRate,
+		Tags:              flatTags(a.Tags),
+	}
 }
